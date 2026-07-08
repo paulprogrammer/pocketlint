@@ -55,8 +55,12 @@ class AudioProcessor {
     console.log(`[AudioProcessor] Channel integrated loudness: left/remote=${leftLoudness} LUFS, right/local=${rightLoudness} LUFS`);
 
     const SILENCE_THRESHOLD = -45.0;
-    const isLeftSilent = leftLoudness <= SILENCE_THRESHOLD;
-    const isRightSilent = rightLoudness <= SILENCE_THRESHOLD;
+    // ffmpeg reports "-inf" LUFS for a fully silent channel, which parseFloat turns
+    // into NaN. Treat any non-finite measurement as silent so we never feed -inf/inf
+    // into loudnorm, whose measured_* params are clamped to a finite range ([-99, 0]).
+    const isSilent = (loudness) => !Number.isFinite(loudness) || loudness <= SILENCE_THRESHOLD;
+    const isLeftSilent = isSilent(leftLoudness);
+    const isRightSilent = isSilent(rightLoudness);
 
     // Build an independent processing chain per channel, then recombine to a
     // stereo file so the remote (system) and local (mic) speakers stay on

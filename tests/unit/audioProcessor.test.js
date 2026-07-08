@@ -165,5 +165,35 @@ Output message
       // ...but the silent (left) channel is not.
       expect(filterComplex).not.toContain('measured_I=-50.0');
     });
+
+    it('should treat a fully silent (-inf LUFS) channel as silent and never feed -inf/inf into loudnorm', async () => {
+      let loudnessCount = 0;
+      mockShell.execWithCallback.mockImplementation((cmd, cb) => {
+        loudnessCount++;
+        // Left/remote is digital silence: ffmpeg reports -inf/inf, which parseFloat -> NaN.
+        // Right/local is active.
+        const stats = loudnessCount === 1
+          ? '{ "input_i": "-inf", "input_tp": "-inf", "input_lra": "0.00", "input_thresh": "-70.00", "target_offset": "inf" }'
+          : '{ "input_i": "-26.93", "input_tp": "-6.56", "input_lra": "13.60", "input_thresh": "-39.14", "target_offset": "2.27" }';
+        cb(null, '', stats);
+      });
+
+      mockShell.execFileWithCallback.mockImplementation((file, args, cb) => {
+        cb(null, 'stdout', 'stderr');
+      });
+
+      mockFs.existsSync.mockReturnValue(true);
+
+      await processor.normalizeAndTagRecording('temp.wav', 'final.ogg', 'Paul Williams');
+
+      const [, args] = mockShell.execFileWithCallback.mock.calls[0];
+      const filterComplex = args[args.indexOf('-filter_complex') + 1];
+      // The silent channel must NOT push non-finite measurements into loudnorm.
+      expect(filterComplex).not.toContain('measured_I=-inf');
+      expect(filterComplex).not.toContain('measured_TP=-inf');
+      expect(filterComplex).not.toContain('offset=inf');
+      // The active channel is still normalized with its finite stats.
+      expect(filterComplex).toContain('measured_I=-26.93:measured_TP=-6.56:measured_LRA=13.60:measured_thresh=-39.14:offset=2.27');
+    });
   });
 });
