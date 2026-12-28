@@ -15,7 +15,6 @@ const pactlParser = require('./src/utils/pactlParser');
 const shell = require('./src/utils/shell');
 const StorageService = require('./src/services/storage');
 const AudioSystemService = require('./src/services/audioSystemService');
-const AudioProcessor = require('./src/services/audioProcessor');
 const PocketUploader = require('./src/services/uploader');
 
 // Initialize Services
@@ -23,8 +22,16 @@ const userDataPath = app.getPath('userData');
 const storage = new StorageService(userDataPath);
 storage.load();
 
+// A recording still marked active at startup was cut off by a crash. What reached
+// disk is playable, so mark it failed, which lets the user retry the upload.
+for (const item of storage.queue) {
+  if (item.status === 'RECORDING') {
+    item.status = 'FAILED';
+    item.error = 'Recording interrupted by an unexpected exit';
+  }
+}
+
 const audioSystem = new AudioSystemService(shell, pactlParser);
-const audioProcessor = new AudioProcessor(shell);
 
 // In-memory Electron process/window state
 let recordingStartTime = 0;
@@ -195,12 +202,11 @@ ipcMain.handle('start-recording', async (event, title, speakerName) => {
     const id = Date.now().toString();
     const fileName = `recording_${id}.ogg`;
     const filePath = path.join(storage.recordingsDir, fileName);
-    const tempWavPath = filePath + '.tmp.wav';
 
     recordingStartTime = Date.now();
     currentRecordingId = id;
 
-    await audioSystem.startRecording(tempWavPath);
+    await audioSystem.startRecording(filePath, speakerName);
 
     const item = {
       id,
@@ -209,11 +215,10 @@ ipcMain.handle('start-recording', async (event, title, speakerName) => {
       filePath,
       recordingAt: new Date().toISOString(),
       duration: 0,
-      status: 'RECORDED',
+      status: 'RECORDING',
       error: null,
       pocketId: null,
-      speakerName: speakerName || 'Local Speaker',
-      tempWavPath
+      speakerName: speakerName || 'Local Speaker'
     };
 
     storage.queue.unshift(item); // Add to the top
@@ -241,38 +246,28 @@ ipcMain.handle('stop-recording', async () => {
       storage.saveQueue();
     }
 
-    await audioSystem.stopRecording();
+    try {
+      await audioSystem.stopRecording();
+    } catch (err) {
+      if (item) {
+        item.status = 'FAILED';
+        item.error = err.message;
+        storage.saveQueue();
+        sendQueueUpdate();
+      }
+      throw err;
+    }
 
     if (item) {
-      item.status = 'PROCESSING';
+      item.status = 'RECORDED';
       storage.saveQueue();
       sendQueueUpdate();
 
-      // Normalize and tag recording in the background, then trigger upload
-      audioProcessor.normalizeAndTagRecording(item.tempWavPath, item.filePath, item.speakerName)
-        .catch((err) => {
-          console.error('[AudioNormalizer] Error during normalization:', err);
-          item.status = 'FAILED';
-          item.error = err.message;
-          storage.saveQueue();
-        })
-        .finally(() => {
-          sendQueueUpdate();
-          if (item.status === 'FAILED') {
-            return;
-          }
-          if (storage.config.apiKey) {
-            uploader.uploadRecording(item.id).catch((err) => {
-              console.error('Background upload failure:', err);
-            });
-          } else {
-            item.status = 'RECORDED';
-            storage.saveQueue();
-            sendQueueUpdate();
-          }
+      if (storage.config.apiKey) {
+        uploader.uploadRecording(item.id).catch((err) => {
+          console.error('Background upload failure:', err);
         });
-    } else {
-      sendQueueUpdate();
+      }
     }
 
     return { success: true, item };

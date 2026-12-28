@@ -1,3 +1,5 @@
+const { EventEmitter } = require('events');
+const { PassThrough } = require('stream');
 const AudioSystemService = require('../../src/services/audioSystemService');
 
 describe('AudioSystemService', () => {
@@ -83,44 +85,80 @@ describe('AudioSystemService', () => {
   });
 
   describe('recording operations', () => {
-    it('should spawn pw-record with correct arguments', async () => {
-      const mockProcess = {
-        on: jest.fn()
-      };
-      mockShell.spawn.mockReturnValue(mockProcess);
+    let recorder;
+    let encoder;
 
-      await service.startRecording('temp.wav');
-
-      expect(mockShell.spawn).toHaveBeenCalledWith('pw-record', [
-        '--target=PocketRecordMix',
-        '--properties=stream.capture.sink=true',
-        'temp.wav'
-      ]);
-      expect(mockProcess.on).toHaveBeenCalledWith('exit', expect.any(Function));
-      expect(service.isRecording()).toBe(true);
+    beforeEach(() => {
+      recorder = Object.assign(new EventEmitter(), { stdout: new PassThrough(), kill: jest.fn() });
+      encoder = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stderr: new PassThrough() });
+      encoder.stdin.bytesWritten = 4096;
+      mockShell.spawn.mockImplementation((cmd) => (cmd === 'ffmpeg' ? encoder : recorder));
+      jest.spyOn(console, 'error').mockImplementation(() => {});
     });
 
-    it('should kill the recording process and resolve stopRecording', async () => {
-      const mockProcess = {
-        on: jest.fn(),
-        kill: jest.fn()
-      };
-      let exitCallback;
-      mockProcess.on.mockImplementation((event, cb) => {
-        if (event === 'exit') exitCallback = cb;
-      });
-      mockShell.spawn.mockReturnValue(mockProcess);
+    afterEach(() => jest.restoreAllMocks());
 
-      await service.startRecording('temp.wav');
+    it('should pipe pw-record into a mono Opus encoder', async () => {
+      await service.startRecording('out.ogg', 'Paul');
 
-      const stopPromise = service.stopRecording();
-      expect(mockProcess.kill).toHaveBeenCalledWith('SIGINT');
+      const [, recorderArgs] = mockShell.spawn.mock.calls.find(([cmd]) => cmd === 'pw-record');
+      expect(recorderArgs).toEqual(expect.arrayContaining(['--target=PocketRecordMix', '--raw', '-']));
 
-      // Simulate process exit
-      exitCallback();
+      const [, encoderArgs] = mockShell.spawn.mock.calls.find(([cmd]) => cmd === 'ffmpeg');
+      expect(encoderArgs).toEqual(expect.arrayContaining(['pipe:0', 'libopus', '-flush_packets', 'title=Paul']));
+      expect(encoderArgs[encoderArgs.length - 1]).toBe('out.ogg');
 
-      await stopPromise;
+      recorder.stdout.write('pcm');
+      await new Promise(setImmediate);
+      expect(encoder.stdin.read().toString()).toBe('pcm');
+      expect(service.isRecording()).toBe(true);
+      await expect(service.startRecording('other.ogg')).rejects.toThrow('already in progress');
+    });
+
+    it('should resolve stopRecording only after the encoder has finalized the file', async () => {
+      await service.startRecording('out.ogg');
+      let stopped = false;
+      const stop = service.stopRecording().then(() => { stopped = true; });
+
+      expect(recorder.kill).toHaveBeenCalledWith('SIGINT');
+      await new Promise(setImmediate);
+      expect(stopped).toBe(false);
+
+      encoder.emit('close', 0);
+      await stop;
       expect(service.isRecording()).toBe(false);
+    });
+
+    it('should hold an encoder failure until stop, then report it', async () => {
+      await service.startRecording('out.ogg');
+      encoder.stderr.write('No space left on device');
+      await new Promise(setImmediate);
+      encoder.emit('close', 1);
+
+      expect(service.isRecording()).toBe(true);
+      await expect(service.stopRecording()).rejects.toThrow('No space left on device');
+      expect(service.isRecording()).toBe(false);
+    });
+
+    it('should report a missing ffmpeg binary', async () => {
+      await service.startRecording('out.ogg');
+      encoder.emit('error', new Error('spawn ffmpeg ENOENT'));
+      await expect(service.stopRecording()).rejects.toThrow('ffmpeg failed to start');
+    });
+
+    it('should report a missing pw-record binary', async () => {
+      await service.startRecording('out.ogg');
+      recorder.emit('error', new Error('spawn pw-record ENOENT'));
+      expect(encoder.stdin.writableEnded).toBe(true);
+      encoder.emit('close', 0);
+      await expect(service.stopRecording()).rejects.toThrow('pw-record failed to start');
+    });
+
+    it('should fail when no audio was captured', async () => {
+      await service.startRecording('out.ogg');
+      encoder.stdin.bytesWritten = 0;
+      encoder.emit('close', 0);
+      await expect(service.stopRecording()).rejects.toThrow('No audio was captured');
     });
   });
 

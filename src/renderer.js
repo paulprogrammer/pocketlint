@@ -428,6 +428,9 @@ function renderQueue(queue) {
     let statusBadge = '';
     
     switch (item.status) {
+      case 'RECORDING':
+        statusBadge = '<span class="badge badge-processing"><div class="spinner"></div> Recording</span>';
+        break;
       case 'RECORDED':
         statusBadge = '<span class="badge badge-recorded">Ready to sync</span>';
         break;
@@ -527,6 +530,7 @@ function renderQueue(queue) {
     const deleteBtn = document.createElement('button');
     deleteBtn.className = 'icon-btn';
     deleteBtn.title = 'Delete Recording';
+    deleteBtn.disabled = item.status === 'RECORDING';
     deleteBtn.innerHTML = `
       <svg viewBox="0 0 24 24" width="16" height="16">
         <path fill="currentColor" d="M6,19A2,2,0,0,0,8,21H16a2,2,0,0,0,2-2V7H6V19M8,9h8v10H8V9M15.5,4l-1-1h-5l-1,1H5V6H19V4H15.5Z"/>

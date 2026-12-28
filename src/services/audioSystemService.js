@@ -1,8 +1,10 @@
+const { buildRecorderArgs, buildEncoderArgs } = require('../utils/encoderArgs');
+
 class AudioSystemService {
   constructor(shellClient, parser) {
     this.shell = shellClient;
     this.parser = parser;
-    this.recordProcess = null;
+    this.recording = null;
     this.playbackProcess = null;
   }
 
@@ -61,40 +63,78 @@ class AudioSystemService {
   }
 
   isRecording() {
-    return !!this.recordProcess;
+    return !!this.recording;
   }
 
   isPlaying() {
     return !!this.playbackProcess;
   }
 
-  async startRecording(tempWavPath) {
-    if (this.recordProcess) {
+  // Pipes pw-record into FFmpeg so the upload-ready file is encoded during the meeting.
+  async startRecording(outputPath, title) {
+    if (this.recording) {
       throw new Error('Recording is already in progress.');
     }
-    this.recordProcess = this.shell.spawn('pw-record', [
-      '--target=PocketRecordMix',
-      '--properties=stream.capture.sink=true',
-      tempWavPath
-    ]);
-    this.recordProcess.on('exit', () => {
-      this.recordProcess = null;
+
+    const encoder = this.shell.spawn('ffmpeg', buildEncoderArgs(outputPath, title), {
+      stdio: ['pipe', 'ignore', 'pipe']
     });
+    const recorder = this.shell.spawn('pw-record', buildRecorderArgs(), {
+      stdio: ['ignore', 'pipe', 'inherit']
+    });
+
+    let failure = null;
+    let encoderLog = '';
+    const fail = (message) => {
+      if (failure) return;
+      failure = new Error(message);
+      console.error(`[AudioSystemService] ${message}`);
+    };
+
+    encoder.stderr.on('data', (chunk) => {
+      encoderLog = (encoderLog + chunk).slice(-2000);
+    });
+    // A dead encoder surfaces here as EPIPE; its exit code carries the useful error.
+    encoder.stdin.on('error', () => {});
+
+    recorder.on('error', (err) => {
+      fail(`pw-record failed to start: ${err.message}`);
+      encoder.stdin.end();
+    });
+
+    // Resolves (never rejects) with an Error or null, so a failure mid-meeting is
+    // held until stopRecording() reports it.
+    const finished = new Promise((resolve) => {
+      encoder.on('error', (err) => {
+        fail(`ffmpeg failed to start: ${err.message}`);
+        recorder.kill('SIGINT');
+        resolve(failure);
+      });
+      encoder.on('close', (code) => {
+        if (code !== 0) {
+          fail(`ffmpeg exited with code ${code}: ${encoderLog.trim()}`);
+        } else if (encoder.stdin.bytesWritten === 0) {
+          fail('No audio was captured from PocketRecordMix');
+        }
+        recorder.kill('SIGINT');
+        resolve(failure);
+      });
+    });
+
+    // When pw-record exits, pipe() closes FFmpeg's stdin and FFmpeg finalizes the file.
+    recorder.stdout.pipe(encoder.stdin);
+    this.recording = { recorder, finished };
   }
 
   async stopRecording() {
-    return new Promise((resolve) => {
-      if (!this.recordProcess) {
-        return resolve();
-      }
-      this.recordProcess.kill('SIGINT');
-      const checkInterval = setInterval(() => {
-        if (!this.recordProcess) {
-          clearInterval(checkInterval);
-          resolve();
-        }
-      }, 50);
-    });
+    if (!this.recording) return;
+    const { recorder, finished } = this.recording;
+    this.recording = null;
+
+    // Signal only pw-record. Interrupting FFmpeg drops the audio buffered in loudnorm.
+    recorder.kill('SIGINT');
+    const failure = await finished;
+    if (failure) throw failure;
   }
 
   async playRecording(filePath, targetSink, onExit) {
